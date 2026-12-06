@@ -1,3 +1,5 @@
+# -*- coding: utf-8 -*-
+
 import re, json, base64
 try:
     import requests as _requests
@@ -5,18 +7,29 @@ except Exception:
     _requests = None
 
 
+try:
+    from base.spider import Spider as BaseSpider
+except Exception:
+    class BaseSpider(object):
+        pass
+
+
 def _html_unescape(s):
     import html as _h
     return _h.unescape(s) if s else s
 
 
-class Spider:
+class Spider(BaseSpider):
     def __init__(self):
+        try:
+            super().__init__()
+        except Exception:
+            pass
         self.site = "https://vhd823jr7ypw.ngyouxi.com"
         self.name = "巨婴云播"
         self.header = {
             "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-S9080) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-            "Referer": self.site,
+            "Referer": self.site + "/",
             "Accept-Language": "zh-CN,zh;q=0.9",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
@@ -41,6 +54,9 @@ class Spider:
     def destroy(self):
         pass
 
+    def getName(self):
+        return self.name
+
     def action(self, action):
         return {}
 
@@ -52,6 +68,8 @@ class Spider:
             try:
                 r = self.s.get(url, headers=h, timeout=12, allow_redirects=True)
                 if r.status_code < 400:
+                    if not r.encoding or r.encoding.lower() in ("iso-8859-1", "ascii"):
+                        r.encoding = "utf-8"
                     return r.text
             except Exception:
                 pass
@@ -107,7 +125,7 @@ class Spider:
 
     def _home_html(self):
         if self._home is None:
-            self._home = self._get_dec(self.site)
+            self._home = self._get_dec(self.site + "/")
         return self._home or ""
 
     def _cats(self):
@@ -217,6 +235,14 @@ class Spider:
         except Exception:
             pg = 1
         tid = str(tid).strip()
+        if isinstance(extend, str) and extend.strip():
+            try:
+                e = json.loads(extend)
+                extend = e if isinstance(e, dict) else None
+            except Exception:
+                extend = None
+        if not extend and isinstance(self._extend, dict):
+            extend = self._extend
         cid = self._resolve_cid(tid, extend)
         list_url = self.site.rstrip("/") + "/list/video/" + cid + ".html"
         if pg == 1:
@@ -353,4 +379,3 @@ class Spider:
                 return [200, resp.headers.get("Content-Type", "application/octet-stream"), resp.read(), None]
         except Exception:
             return [403, "text/plain", b"", None]
-              

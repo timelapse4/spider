@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-黄果短剧 TVBox/影视仓 爬虫 (patched)
+黄果短剧 TVBox/影视仓 爬虫 (patched for /en/ routes)
 域名: https://q5a1.yhanwnftm.cc
 """
 import re
@@ -33,6 +33,19 @@ class Spider(Spider):
     def init(self, extend=""):
         # 直链域名，失效时改这里
         self.host = "https://q5a1.yhanwnftm.cc"
+        ext = str(extend or "")
+        self.pics_direct = "direct=1" in ext
+        self.debug = "debug=1" in ext
+        self.last_error = ""
+
+        # รองรับ prefix ภาษา เช่น /en/ (ค่าเริ่มต้น), /zh/ หรือว่าง (lang=none)
+        m_lang = re.search(r"(?:^|[;&|,\s])lang=([a-zA-Z_-]+)", ext)
+        lang_val = (m_lang.group(1).lower() if m_lang else "en").strip("/")
+        if lang_val in ("none", "off", "0", "root"):
+            self.lang_prefix = ""
+        else:
+            self.lang_prefix = f"/{lang_val}"
+
         self.headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Linux; Android 13; Mobile) "
@@ -40,13 +53,12 @@ class Spider(Spider):
                 "Chrome/124.0.0.0 Mobile Safari/537.36"
             ),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Referer": self.host + "/",
+            "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7"
+            if self.lang_prefix == "/en"
+            else "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": self._build_url("/"),
         }
-        ext = str(extend or "")
-        self.pics_direct = "direct=1" in ext
-        self.debug = "debug=1" in ext
-        self.last_error = ""
+
         self.categories = [
             {"type_id": "ai-duanju", "type_name": "AI成人短剧"},
             {"type_id": "ai-manju", "type_name": "AI成人漫剧"},
@@ -55,6 +67,16 @@ class Spider(Spider):
             {"type_id": "ranks/hot", "type_name": "排行榜"},
             {"type_id": "newest", "type_name": "最近上新"},
         ]
+
+    def _build_url(self, path, use_lang=True):
+        p = "/" + str(path or "").lstrip("/")
+        if use_lang and self.lang_prefix:
+            if p == self.lang_prefix or p.startswith(self.lang_prefix + "/"):
+                return self.host.rstrip("/") + p
+            if p == "/":
+                return self.host.rstrip("/") + self.lang_prefix + "/"
+            return self.host.rstrip("/") + self.lang_prefix + p
+        return self.host.rstrip("/") + p
 
     def _log(self, msg):
         if self.debug:
@@ -85,8 +107,7 @@ class Spider(Spider):
 
     def _get(self, url, referer=None, asjson=False):
         headers = dict(self.headers)
-        if referer:
-            headers["Referer"] = referer
+        headers["Referer"] = referer or self._build_url("/")
         for i in range(3):
             try:
                 r = self.fetch(url, headers=headers, timeout=20, verify=False)
@@ -121,7 +142,7 @@ class Spider(Spider):
         if u.startswith("//"):
             return "https:" + u
         if u.startswith("/"):
-            return self.host + u
+            return self.host.rstrip("/") + u
         if not u.startswith("http"):
             return self.host.rstrip("/") + "/" + u.lstrip("/")
         return u
@@ -205,7 +226,7 @@ class Spider(Spider):
                 time.sleep(1)
         return None
 
-    # ---------- 列表解析（关键：排除 __ 子节点 + 多层兜底） ----------
+    # ---------- 列表解析 ----------
     def _first_img(self, node):
         for xp in (
             ".//img/@data-src",
@@ -298,7 +319,6 @@ class Spider(Spider):
                 '//*[contains(@class,"hg-drama-card") and not(contains(@class,"hg-drama-card__"))]'
             )
 
-        # 兜底：若 class 改版，直接抓 detail/video 链接容器
         if not nodes:
             nodes = tree.xpath('//a[contains(@href,"/detail/") or contains(@href,"/video/")]')
 
@@ -373,14 +393,31 @@ class Spider(Spider):
         m = re.search(r'data-panel-total="(\d+)"', html or "")
         return int(m.group(1)) if m else 0
 
+    def _fetch_with_lang_fallback(self, path_no_pg, pg=1):
+        p = str(path_no_pg).strip("/")
+        suffix = f"/{p}/" if pg == 1 else f"/{p}/{pg}/"
+        url_lang = self._build_url(suffix, use_lang=True)
+        html = self._get(url_lang)
+        cards = self._cards(html, all_grids=True)
+        if cards:
+            return html, cards, url_lang
+
+        # ลอง fallback เป็น root (ไม่มี /en/) ถ้าเปิด lang อยู่
+        if self.lang_prefix:
+            url_root = self._build_url(suffix, use_lang=False)
+            html2 = self._get(url_root)
+            cards2 = self._cards(html2, all_grids=True)
+            if cards2:
+                return html2, cards2, url_root
+            return html2 or html, cards2, url_root
+        return html, cards, url_lang
+
     # ---------- 接口 ----------
     def homeContent(self, filter):
-        html = self._get(self.host.rstrip("/") + "/")
-        cards = self._cards(html, all_grids=True)
-        # 若首页无卡片，尝试用首个分类兜底，避免 hub 永远显示 Nothing here
+        html, cards, _ = self._fetch_with_lang_fallback("", pg=1)
         if not cards and self.categories:
             first_tid = self.categories[0]["type_id"]
-            cards = self._cards(self._get(f"{self.host}/{first_tid}/"), all_grids=True)
+            _, cards, _ = self._fetch_with_lang_fallback(first_tid, pg=1)
         return {
             "class": self.categories,
             "list": cards,
@@ -388,15 +425,20 @@ class Spider(Spider):
         }
 
     def homeVideoContent(self):
-        return {"list": self._cards(self._get(self.host.rstrip("/") + "/"), all_grids=True)}
+        _, cards, _ = self._fetch_with_lang_fallback("", pg=1)
+        return {"list": cards}
 
     def categoryContent(self, tid, pg, filter, extend):
         pg = int(pg or 1)
         tid = str(tid).strip("/")
-        url = f"{self.host}/{tid}/" if pg == 1 else f"{self.host}/{tid}/{pg}/"
-        html = self._get(url)
         if "rank" in tid:
+            suffix = f"/{tid}/" if pg == 1 else f"/{tid}/{pg}/"
+            url = self._build_url(suffix, use_lang=True)
+            html = self._get(url)
             cards = self._rank_items(html) or self._cards(html, all_grids=True)
+            if not cards and self.lang_prefix:
+                html2 = self._get(self._build_url(suffix, use_lang=False))
+                cards = self._rank_items(html2) or self._cards(html2, all_grids=True)
             return {
                 "page": pg,
                 "pagecount": 9999,
@@ -404,7 +446,8 @@ class Spider(Spider):
                 "total": 99999,
                 "list": cards,
             }
-        cards = self._cards(html, all_grids=True)
+
+        html, cards, _ = self._fetch_with_lang_fallback(tid, pg=pg)
         total = self._panel_total(html)
         pagecount = max(1, (total + 23) // 24) if total else 9999
         return {
@@ -417,7 +460,9 @@ class Spider(Spider):
 
     def detailContent(self, ids):
         vid = str(ids[0])
-        html = self._get(f"{self.host}/detail/{vid}/")
+        html = self._get(self._build_url(f"/detail/{vid}/", use_lang=True))
+        if not html and self.lang_prefix:
+            html = self._get(self._build_url(f"/detail/{vid}/", use_lang=False))
         result = {"list": []}
         if not html:
             return result
@@ -472,7 +517,7 @@ class Spider(Spider):
             if play:
                 eps = [f"第1集${self._fix(play[0])}"]
             else:
-                eps = [f"第1集${self.host}/video/{vid}/"]
+                eps = [f"第1集${self._build_url(f'/video/{vid}/', use_lang=True)}"]
 
         info = {
             "vod_id": vid,
@@ -503,13 +548,19 @@ class Spider(Spider):
         return result
 
     def searchContent(self, key, quick, pg="1"):
-        url = f"{self.host}/search/video/{quote(str(key))}/"
-        return {"list": self._cards(self._get(url), all_grids=True), "page": int(pg or 1)}
+        q = quote(str(key))
+        url = self._build_url(f"/search/video/{q}/", use_lang=True)
+        html = self._get(url)
+        cards = self._cards(html, all_grids=True)
+        if not cards and self.lang_prefix:
+            html2 = self._get(self._build_url(f"/search/video/{q}/", use_lang=False))
+            cards = self._cards(html2, all_grids=True)
+        return {"list": cards, "page": int(pg or 1)}
 
     def playerContent(self, flag, id, vipFlags):
         url = self._fix(id)
         play = ""
-        html = self._get(url, referer=self.host)
+        html = self._get(url, referer=self._build_url("/"))
         if html:
             mm = re.search(
                 r'<script id="videoInitialData" type="application/json">(.*?)</script>',
@@ -541,7 +592,7 @@ class Spider(Spider):
                 play = mm2.group(1) if mm2 else ""
         header = {
             "User-Agent": self.headers.get("User-Agent", "Mozilla/5.0"),
-            "Referer": self.host + "/",
+            "Referer": self._build_url("/"),
         }
         return {"parse": 0, "url": play, "header": header}
 
@@ -564,4 +615,3 @@ class Spider(Spider):
     def isVideoFormat(self, url):
         u = url or ""
         return ".m3u8" in u or ".mp4" in u
-

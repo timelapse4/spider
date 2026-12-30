@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-黄果短剧 TVBox/影视仓 爬虫 (v3: optional lxml + regex/html fallback + safe error handling)
+黄果短剧 TVBox/影视仓 爬虫 (v3.3: cover attributes fallback + safe proxy URL)
 域名: https://q5a1.yhanwnftm.cc
 """
 import html as _html
@@ -168,10 +168,16 @@ class Spider(BaseSpider):
         if self.pics_direct:
             return u
         try:
-            enc = quote(b64encode(u.encode("utf-8")).decode("utf-8"), safe="")
-            return f"{self.getProxyUrl()}&url={enc}&type=img"
+            get_proxy = getattr(self, "getProxyUrl", None)
+            if callable(get_proxy):
+                proxy_base = get_proxy()
+                if proxy_base:
+                    enc = quote(b64encode(u.encode("utf-8")).decode("utf-8"), safe="")
+                    sep = "&" if "?" in proxy_base else "?"
+                    return f"{proxy_base}{sep}url={enc}&type=img"
         except Exception:
-            return u
+            pass
+        return u
 
     _IMG_KEY = bytes([102, 53, 100, 57, 54, 53, 100, 102, 55, 53, 51, 51, 54, 50, 55, 48])
     _IMG_IV = bytes([57, 55, 98, 54, 48, 51, 57, 52, 97, 98, 99, 50, 102, 98, 101, 49])
@@ -222,7 +228,13 @@ class Spider(BaseSpider):
         m = re.search(r"/(?:en/)?(?:detail|video)/(\d+)", href)
         if not m:
             return None
-        img = (card.xpath(".//img/@data-src") or card.xpath(".//img/@src") or [""])[0]
+        img = (
+            card.xpath(".//img/@data-src")
+            or card.xpath(".//img/@data-original")
+            or card.xpath(".//img/@data-lazy-src")
+            or card.xpath(".//img/@src")
+            or [""]
+        )[0]
         title = "".join(
             card.xpath('.//*[contains(@class,"hg-drama-card__title")]//text()')
         ).strip()
@@ -242,6 +254,12 @@ class Spider(BaseSpider):
             rem = f"{rem} · {score}"
         elif not rem:
             rem = score
+        if not img:
+            bg = card.xpath('.//@style[contains(.,"background-image")]')
+            if bg:
+                bm = re.search(r'url\(["\']?([^"\')]+)["\']?\)', bg[0])
+                if bm:
+                    img = bm.group(1)
         return {
             "vod_id": m.group(1),
             "vod_name": _html.unescape(title),
@@ -269,7 +287,7 @@ class Spider(BaseSpider):
                 title = am.group(1).strip() if am else ""
             if not title:
                 continue
-            im = re.search(r'<img[^>]+(?:data-src|src)=["\']([^"\']+)["\']', block)
+            im = re.search(r'<img[^>]+(?:data-src|data-original|data-lazy-src|src)=["\']([^"\']+)["\']', block)
             img = im.group(1) if im else ""
             em = re.search(
                 r'class=["\'][^"\']*hg-drama-card__episode[^"\']*["\'][^>]*>([\s\S]*?)</',

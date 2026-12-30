@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-黄果短剧 TVBox/影视仓 爬虫 (修复版)
+黄果短剧 TVBox/影视仓 爬虫 (修复 + 调试版)
 域名: https://q5a1.yhanwnftm.cc
 """
 import re
@@ -198,6 +198,8 @@ class Spider(Spider):
         if not html:
             return []
         tree = etree.HTML(html)
+        if tree is None:
+            return []
         card_xp = './/*[contains(@class,"hg-drama-card") and not(contains(@class,"hg-drama-card__"))]'
         nodes = []
         if all_grids:
@@ -227,6 +229,8 @@ class Spider(Spider):
         if not html:
             return []
         tree = etree.HTML(html)
+        if tree is None:
+            return []
         item_xp = './/*[contains(@class,"hg-rank-item") and not(contains(@class,"hg-rank-item__"))]'
         lists = tree.xpath('//*[contains(@class,"hg-rank-list")]')
         nodes = lists[0].xpath(item_xp) if lists else tree.xpath(
@@ -284,24 +288,46 @@ class Spider(Spider):
     def categoryContent(self, tid, pg, filter, extend):
         pg = int(pg or 1)
         tid = str(tid).strip("/")
-        if "rank" in tid:
-            url = f"{self.host}/{tid}/" if pg == 1 else f"{self.host}/{tid}/{pg}/"
-            return {
-                "page": pg,
-                "pagecount": 9999,
-                "limit": 20,
-                "total": 99999,
-                "list": self._rank_items(self._get(url)),
-            }
         url = f"{self.host}/{tid}/" if pg == 1 else f"{self.host}/{tid}/{pg}/"
-        html = self._get(url)
-        cards = self._cards(html)
+        err = ""
+        html = ""
+        code = ""
+        try:
+            r = self.fetch(url, headers=self.headers, timeout=20, verify=False)
+            code = str(getattr(r, "status_code", "?"))
+            html = (
+                r.text
+                if hasattr(r, "text")
+                else (r.content.decode("utf-8", "ignore") if hasattr(r, "content") else str(r))
+            )
+        except Exception as e:
+            err = str(e)
+
+        if "rank" in tid:
+            cards = self._rank_items(html) if html else []
+            limit = 20
+        else:
+            cards = self._cards(html) if html else []
+            limit = 24
+
+        # 如果依然为空，显示调试卡片以便直接看到状态码 / HTML 预览 / 报错
+        if not cards:
+            preview = (html or err).replace("\n", " ").replace("\r", " ")[:120]
+            cards = [
+                {
+                    "vod_id": "debug",
+                    "vod_name": f"DEBUG code={code} len={len(html or '')}",
+                    "vod_pic": "",
+                    "vod_remarks": preview or "EMPTY",
+                }
+            ]
+
         total = self._panel_total(html)
-        pagecount = max(1, (total + 23) // 24) if total else 9999
+        pagecount = max(1, (total + limit - 1) // limit) if total else 9999
         return {
             "page": pg,
             "pagecount": pagecount,
-            "limit": 24,
+            "limit": limit,
             "total": total or 99999,
             "list": cards,
         }
@@ -318,6 +344,8 @@ class Spider(Spider):
         if not html:
             return result
         tree = etree.HTML(html)
+        if tree is None:
+            return result
         name = "".join(tree.xpath("//h1/text()")).strip()
         if not name:
             return result

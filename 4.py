@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-黄果短剧 TVBox/影视仓 爬虫 (v2: requests/urllib fallback + 修复版)
+黄果短剧 TVBox/影视仓 爬虫 (v3: optional lxml + regex/html fallback + safe error handling)
 域名: https://q5a1.yhanwnftm.cc
 """
 import html as _html
@@ -10,7 +10,11 @@ import json
 import time
 from base64 import b64encode, b64decode
 from urllib.parse import quote, unquote
-from lxml import etree
+
+try:
+    from lxml import etree as _etree
+except Exception:
+    _etree = None
 
 try:
     import urllib3
@@ -91,7 +95,6 @@ class Spider(BaseSpider):
         if referer:
             headers["Referer"] = referer
 
-        # 1) 优先使用 requests
         if _requests is not None:
             client = self.s if self.s is not None else _requests
             for i in range(2):
@@ -99,7 +102,7 @@ class Spider(BaseSpider):
                     r = client.get(
                         url,
                         headers=headers,
-                        timeout=15,
+                        timeout=12,
                         allow_redirects=True,
                         verify=False,
                     )
@@ -115,16 +118,15 @@ class Spider(BaseSpider):
                 except Exception:
                     if i == 1:
                         break
-                    time.sleep(0.8)
+                    time.sleep(0.6)
 
-        # 2) Fallback 到 urllib.request
         try:
             import ssl
             import urllib.request
 
             ctx = ssl._create_unverified_context()
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+            with urllib.request.urlopen(req, timeout=12, context=ctx) as resp:
                 data = resp.read()
                 return data if binary else data.decode("utf-8", "ignore")
         except Exception:
@@ -210,8 +212,8 @@ class Spider(BaseSpider):
             return "image/gif"
         return "image/jpeg"
 
-    # ---------- 列表解析（关键：排除 __ 子节点） ----------
-    def _card(self, card):
+    # ---------- 列表解析（优先 lxml，失败自动回退 regex） ----------
+    def _card_lxml(self, card):
         a = card.xpath('.//a[contains(@href,"/detail/") or contains(@href,"/video/")]')
         if not a:
             return None
@@ -230,7 +232,6 @@ class Spider(BaseSpider):
             title = "".join(a.xpath(".//text()")).strip()
         if not title:
             return None
-        title = _html.unescape(title)
         rem = "".join(
             card.xpath('.//*[contains(@class,"hg-drama-card__episode")]//text()')
         ).strip()
@@ -243,103 +244,166 @@ class Spider(BaseSpider):
             rem = score
         return {
             "vod_id": m.group(1),
-            "vod_name": title,
+            "vod_name": _html.unescape(title),
             "vod_pic": self._proxy_pic(img),
             "vod_remarks": _html.unescape(rem),
         }
 
-    def _cards(self, html, all_grids=False):
-        if not html:
-            return []
-        tree = etree.HTML(html)
-        if tree is None:
-            return []
-        card_xp = './/*[contains(@class,"hg-drama-card") and not(contains(@class,"hg-drama-card__"))]'
-        nodes = []
-        if all_grids:
-            for g in tree.xpath('//*[contains(@class,"hg-card-grid")]'):
-                nodes.extend(g.xpath(card_xp))
-        else:
-            grids = tree.xpath('//*[contains(@class,"hg-card-grid")]')
-            if grids:
-                nodes = grids[0].xpath(card_xp)
-            if not nodes:
-                nodes = tree.xpath(
-                    '//*[contains(@class,"hg-drama-card") and not(contains(@class,"hg-drama-card__"))]'
-                )
+    def _cards_regex(self, html_str):
         out, seen = [], set()
-        for card in nodes:
-            try:
-                item = self._card(card)
-                if not item or item["vod_id"] in seen:
-                    continue
-                seen.add(item["vod_id"])
-                out.append(item)
-            except Exception:
+        for m in re.finditer(
+            r'<a[^>]+href=["\']([^"\']*/(?:en/)?(?:detail|video)/(\d+)[^"\']*)["\'][^>]*>([\s\S]*?)</a>',
+            html_str,
+        ):
+            _, vid, block = m.group(1), m.group(2), m.group(3)
+            if vid in seen:
                 continue
+            tm = re.search(
+                r'class=["\'][^"\']*hg-drama-card__title[^"\']*["\'][^>]*>([\s\S]*?)</',
+                block,
+            )
+            if tm:
+                title = re.sub(r"<[^>]+>", "", tm.group(1)).strip()
+            else:
+                am = re.search(r'title=["\']([^"\']+)["\']', m.group(0))
+                title = am.group(1).strip() if am else ""
+            if not title:
+                continue
+            im = re.search(r'<img[^>]+(?:data-src|src)=["\']([^"\']+)["\']', block)
+            img = im.group(1) if im else ""
+            em = re.search(
+                r'class=["\'][^"\']*hg-drama-card__episode[^"\']*["\'][^>]*>([\s\S]*?)</',
+                block,
+            )
+            rem = re.sub(r"<[^>]+>", "", em.group(1)).strip() if em else ""
+            seen.add(vid)
+            out.append(
+                {
+                    "vod_id": vid,
+                    "vod_name": _html.unescape(title),
+                    "vod_pic": self._proxy_pic(img),
+                    "vod_remarks": _html.unescape(rem),
+                }
+            )
         return out
 
-    def _rank_items(self, html):
-        if not html:
+    def _cards(self, html_str, all_grids=False):
+        if not html_str:
             return []
-        tree = etree.HTML(html)
-        if tree is None:
-            return []
-        item_xp = './/*[contains(@class,"hg-rank-item") and not(contains(@class,"hg-rank-item__"))]'
-        lists = tree.xpath('//*[contains(@class,"hg-rank-list")]')
-        nodes = lists[0].xpath(item_xp) if lists else tree.xpath(
-            '//*[contains(@class,"hg-rank-item") and not(contains(@class,"hg-rank-item__"))]'
-        )
-        out, seen = [], set()
-        for item in nodes:
+        if _etree is not None:
             try:
-                a = item.xpath('.//a[contains(@href,"/detail/") or contains(@href,"/video/")]')
-                if not a:
-                    continue
-                m = re.search(r"/(?:en/)?(?:detail|video)/(\d+)", a[0].get("href", ""))
-                if not m or m.group(1) in seen:
-                    continue
-                seen.add(m.group(1))
-                img = (item.xpath(".//img/@data-src") or item.xpath(".//img/@src") or [""])[0]
-                title = "".join(
-                    item.xpath('.//*[contains(@class,"hg-rank-item__title")]//text()')
-                ).strip()
-                if not title:
-                    title = (a[0].get("title") or "").strip()
-                if not title:
-                    continue
-                out.append(
-                    {
-                        "vod_id": m.group(1),
-                        "vod_name": _html.unescape(title),
-                        "vod_pic": self._proxy_pic(img),
-                        "vod_remarks": _html.unescape(
-                            "".join(
-                                item.xpath(
-                                    './/*[contains(@class,"hg-rank-item__tags")]//text()'
-                                )
-                            ).strip()
-                        ),
-                    }
-                )
+                tree = _etree.HTML(html_str)
+                if tree is not None:
+                    card_xp = './/*[contains(@class,"hg-drama-card") and not(contains(@class,"hg-drama-card__"))]'
+                    nodes = []
+                    if all_grids:
+                        for g in tree.xpath('//*[contains(@class,"hg-card-grid")]'):
+                            nodes.extend(g.xpath(card_xp))
+                    else:
+                        grids = tree.xpath('//*[contains(@class,"hg-card-grid")]')
+                        if grids:
+                            nodes = grids[0].xpath(card_xp)
+                        if not nodes:
+                            nodes = tree.xpath(
+                                '//*[contains(@class,"hg-drama-card") and not(contains(@class,"hg-drama-card__"))]'
+                            )
+                    out, seen = [], set()
+                    for card in nodes:
+                        item = self._card_lxml(card)
+                        if item and item["vod_id"] not in seen:
+                            seen.add(item["vod_id"])
+                            out.append(item)
+                    if out:
+                        return out
             except Exception:
-                continue
-        return out
+                pass
+        return self._cards_regex(html_str)
 
-    def _panel_total(self, html):
-        m = re.search(r'data-panel-total="(\d+)"', html or "")
+    def _rank_items(self, html_str):
+        if not html_str:
+            return []
+        if _etree is not None:
+            try:
+                tree = _etree.HTML(html_str)
+                if tree is not None:
+                    item_xp = './/*[contains(@class,"hg-rank-item") and not(contains(@class,"hg-rank-item__"))]'
+                    lists = tree.xpath('//*[contains(@class,"hg-rank-list")]')
+                    nodes = (
+                        lists[0].xpath(item_xp)
+                        if lists
+                        else tree.xpath(
+                            '//*[contains(@class,"hg-rank-item") and not(contains(@class,"hg-rank-item__"))]'
+                        )
+                    )
+                    out, seen = [], set()
+                    for item in nodes:
+                        a = item.xpath(
+                            './/a[contains(@href,"/detail/") or contains(@href,"/video/")]'
+                        )
+                        if not a:
+                            continue
+                        m = re.search(
+                            r"/(?:en/)?(?:detail|video)/(\d+)", a[0].get("href", "")
+                        )
+                        if not m or m.group(1) in seen:
+                            continue
+                        seen.add(m.group(1))
+                        img = (
+                            item.xpath(".//img/@data-src")
+                            or item.xpath(".//img/@src")
+                            or [""]
+                        )[0]
+                        title = "".join(
+                            item.xpath(
+                                './/*[contains(@class,"hg-rank-item__title")]//text()'
+                            )
+                        ).strip()
+                        if not title:
+                            title = (a[0].get("title") or "").strip()
+                        if not title:
+                            continue
+                        out.append(
+                            {
+                                "vod_id": m.group(1),
+                                "vod_name": _html.unescape(title),
+                                "vod_pic": self._proxy_pic(img),
+                                "vod_remarks": _html.unescape(
+                                    "".join(
+                                        item.xpath(
+                                            './/*[contains(@class,"hg-rank-item__tags")]//text()'
+                                        )
+                                    ).strip()
+                                ),
+                            }
+                        )
+                    if out:
+                        return out
+            except Exception:
+                pass
+        return self._cards_regex(html_str)
+
+    def _panel_total(self, html_str):
+        m = re.search(r'data-panel-total="(\d+)"', html_str or "")
         return int(m.group(1)) if m else 0
 
     # ---------- 接口 ----------
     def homeContent(self, filter=None):
+        vod_list = []
+        try:
+            vod_list = self._cards(self._get(self.host), all_grids=True)
+        except Exception:
+            vod_list = []
         return {
             "class": self.categories,
-            "list": self._cards(self._get(self.host), all_grids=True),
+            "list": vod_list,
             "filters": {},
         }
 
     def homeVideoContent(self):
-        return {"list": self._cards(self._get(self.host), all_grids=True)}
+        try:
+            return {"list": self._cards(self._get(self.host), all_grids=True)}
+        except Exception:
+            return {"list": []}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
         try:
@@ -348,30 +412,34 @@ class Spider(BaseSpider):
             pg = 1
         tid = str(tid).strip("/")
         url = f"{self.host}/{tid}/" if pg == 1 else f"{self.host}/{tid}/{pg}/"
-        html = self._get(url)
-        err = "" if html else "fetch failed or empty"
-        code = "200" if html else "ERR"
+        html_str = ""
+        err = ""
+        try:
+            html_str = self._get(url)
+            if not html_str:
+                err = "empty response"
+        except Exception as e:
+            err = str(e)
 
         if "rank" in tid:
-            cards = self._rank_items(html) if html else []
+            cards = self._rank_items(html_str) if html_str else []
             limit = 20
         else:
-            cards = self._cards(html) if html else []
+            cards = self._cards(html_str) if html_str else []
             limit = 24
 
-        # 如果依然为空，显示调试卡片以便直接看到状态 / HTML 预览
         if not cards:
-            preview = (html or err).replace("\n", " ").replace("\r", " ")[:120]
+            preview = (html_str or err).replace("\n", " ").replace("\r", " ")[:120]
             cards = [
                 {
                     "vod_id": "debug",
-                    "vod_name": f"DEBUG code={code} len={len(html or '')}",
+                    "vod_name": f"DEBUG v3 len={len(html_str or '')}",
                     "vod_pic": "",
                     "vod_remarks": preview or "EMPTY",
                 }
             ]
 
-        total = self._panel_total(html)
+        total = self._panel_total(html_str)
         pagecount = max(1, (total + limit - 1) // limit) if total else 9999
         return {
             "page": pg,
@@ -382,72 +450,83 @@ class Spider(BaseSpider):
         }
 
     def detailContent(self, ids):
-        vid = ids
-        if isinstance(ids, (list, tuple)):
-            vid = ids[0] if ids else ""
-        vid = str(vid).strip()
+        vid = ids[0] if isinstance(ids, (list, tuple)) and ids else ids
+        vid = str(vid or "").strip()
         if not vid or vid == "debug":
             return {"list": []}
-        html = ""
+        html_str = ""
         for path in (f"/video/{vid}/", f"/en/video/{vid}/", f"/detail/{vid}/"):
             candidate = self._get(self.host + path)
             if candidate and ("hg-web-detail" in candidate or "<h1" in candidate):
-                html = candidate
+                html_str = candidate
                 break
-        result = {"list": []}
-        if not html:
-            return result
-        tree = etree.HTML(html)
-        if tree is None:
-            return result
-        name = _html.unescape("".join(tree.xpath("//h1/text()")).strip())
-        if not name:
-            return result
-        pic_l = tree.xpath(
-            '//*[contains(@class,"hg-web-detail__poster")]//img/@data-src'
-        )
-        if not pic_l:
-            pic_l = tree.xpath(
-                '//*[contains(@class,"hg-web-detail__poster")]//img/@src'
-            )
-        pic = pic_l[0].strip() if pic_l else ""
-        desc = _html.unescape(
-            "".join(
-                tree.xpath('//*[contains(@class,"hg-web-detail__desc")]//text()')
-            ).strip()
-        )
-        remarks = "".join(
-            tree.xpath(
-                '//*[contains(@class,"hg-web-detail__poster")]'
-                '//*[contains(@class,"hg-web-detail__episode")]//text()'
-            )
-        ).strip()
-        score = "".join(
-            tree.xpath('//*[contains(@class,"hg-web-detail__score")]//text()')
-        ).strip()
-        meta = "".join(
-            tree.xpath(
-                '//*[contains(@class,"hg-web-detail__meta")]'
-                '/span[not(contains(@class,"score"))]//text()'
-            )
-        ).strip()
+        if not html_str:
+            return {"list": []}
 
+        name = ""
+        pic = ""
+        desc = ""
+        remarks = ""
+        score = ""
+        meta = ""
         eps = []
-        for a in tree.xpath('//*[contains(@class,"hg-web-detail__ep-grid")]//a'):
-            href = a.get("href", "")
-            if not href:
-                continue
-            eid = a.get("data-ep-id", "")
-            name_ep = f"第{eid}集" if eid else "".join(a.xpath(".//text()")).strip()
-            if not name_ep:
-                name_ep = "播放"
-            eps.append(f"{_html.unescape(name_ep)}${self._fix(href)}")
+        tags = []
+
+        if _etree is not None:
+            try:
+                tree = _etree.HTML(html_str)
+                if tree is not None:
+                    name = _html.unescape("".join(tree.xpath("//h1/text()")).strip())
+                    pic_l = (
+                        tree.xpath('//*[contains(@class,"hg-web-detail__poster")]//img/@data-src')
+                        or tree.xpath('//*[contains(@class,"hg-web-detail__poster")]//img/@src')
+                    )
+                    pic = pic_l[0].strip() if pic_l else ""
+                    desc = _html.unescape(
+                        "".join(tree.xpath('//*[contains(@class,"hg-web-detail__desc")]//text()')).strip()
+                    )
+                    remarks = "".join(
+                        tree.xpath(
+                            '//*[contains(@class,"hg-web-detail__poster")]'
+                            '//*[contains(@class,"hg-web-detail__episode")]//text()'
+                        )
+                    ).strip()
+                    score = "".join(
+                        tree.xpath('//*[contains(@class,"hg-web-detail__score")]//text()')
+                    ).strip()
+                    meta = "".join(
+                        tree.xpath(
+                            '//*[contains(@class,"hg-web-detail__meta")]'
+                            '/span[not(contains(@class,"score"))]//text()'
+                        )
+                    ).strip()
+                    for a in tree.xpath('//*[contains(@class,"hg-web-detail__ep-grid")]//a'):
+                        href = a.get("href", "")
+                        if not href:
+                            continue
+                        eid = a.get("data-ep-id", "")
+                        name_ep = f"第{eid}集" if eid else "".join(a.xpath(".//text()")).strip()
+                        eps.append(f"{_html.unescape(name_ep or '播放')}${self._fix(href)}")
+                    tags = [
+                        _html.unescape(t.strip())
+                        for t in tree.xpath(
+                            '//*[contains(@class,"hg-web-detail__tags")]'
+                            '//*[contains(@class,"hg-tag")]//text()'
+                        )
+                        if t.strip()
+                    ]
+            except Exception:
+                pass
+
+        if not name:
+            hm = re.search(r"<h1[^>]*>([\s\S]*?)</h1>", html_str)
+            if hm:
+                name = _html.unescape(re.sub(r"<[^>]+>", "", hm.group(1))).strip()
+        if not name:
+            return {"list": []}
+
         if not eps:
-            play = tree.xpath('//*[contains(@class,"hg-web-detail__play")]/@href')
-            if play:
-                eps = [f"第1集${self._fix(play[0])}"]
-            else:
-                eps = [f"第1集${self.host}/video/{vid}/"]
+            eps = [f"第1集${self.host}/video/{vid}/"]
 
         info = {
             "vod_id": vid,
@@ -461,21 +540,12 @@ class Spider(BaseSpider):
             info["vod_remarks"] = remarks
         elif score:
             info["vod_remarks"] = f"{score}分"
-        tags = [
-            _html.unescape(t.strip())
-            for t in tree.xpath(
-                '//*[contains(@class,"hg-web-detail__tags")]'
-                '//*[contains(@class,"hg-tag")]//text()'
-            )
-            if t.strip()
-        ]
         if tags:
             info["vod_class"] = ",".join(tags)
         ym = re.search(r"(20\d{2})-\d{2}-\d{2}", meta or "")
         if ym:
             info["vod_year"] = ym.group(1)
-        result["list"].append(info)
-        return result
+        return {"list": [info]}
 
     def searchContent(self, key, quick=False, pg="1"):
         try:
@@ -483,19 +553,21 @@ class Spider(BaseSpider):
         except Exception:
             pg = 1
         url = f"{self.host}/search/video/{quote(str(key))}/"
-        return {"list": self._cards(self._get(url)), "page": pg}
+        try:
+            return {"list": self._cards(self._get(url)), "page": pg}
+        except Exception:
+            return {"list": [], "page": pg}
 
     def playerContent(self, flag, id, vipFlags=None):
         if isinstance(id, (list, tuple)):
             id = id[0] if id else ""
         url = self._fix(str(id or ""))
         play = ""
-        html = self._get(url, referer=self.host)
-        if html:
+        html_str = self._get(url, referer=self.host)
+        if html_str:
             mm = re.search(
-                r'<script id="videoInitialData" type="application/json">(.*?)</script>',
-                html,
-                re.S,
+                r'<script id="videoInitialData" type="application/json">([\s\S]*?)</script>',
+                html_str,
             )
             if mm:
                 try:
@@ -518,7 +590,7 @@ class Spider(BaseSpider):
                     r'(https?://[^"\']+\.m3u8[^"\']*)',
                     r'(https?://[^"\']+\.mp4[^"\']*)',
                 ):
-                    m = re.search(pat, html)
+                    m = re.search(pat, html_str)
                     if m:
                         play = m.group(1)
                         break

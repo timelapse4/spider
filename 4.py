@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-黄果短剧 TVBox/影视仓 爬虫 (patched for /en/ routes)
+黄果短剧 TVBox/影视仓 爬虫 (修复版)
 域名: https://q5a1.yhanwnftm.cc
 """
 import re
@@ -33,32 +33,19 @@ class Spider(Spider):
     def init(self, extend=""):
         # 直链域名，失效时改这里
         self.host = "https://q5a1.yhanwnftm.cc"
-        ext = str(extend or "")
-        self.pics_direct = "direct=1" in ext
-        self.debug = "debug=1" in ext
-        self.last_error = ""
-
-        # รองรับ prefix ภาษา เช่น /en/ (ค่าเริ่มต้น), /zh/ หรือว่าง (lang=none)
-        m_lang = re.search(r"(?:^|[;&|,\s])lang=([a-zA-Z_-]+)", ext)
-        lang_val = (m_lang.group(1).lower() if m_lang else "en").strip("/")
-        if lang_val in ("none", "off", "0", "root"):
-            self.lang_prefix = ""
-        else:
-            self.lang_prefix = f"/{lang_val}"
-
         self.headers = {
             "User-Agent": (
-                "Mozilla/5.0 (Linux; Android 13; Mobile) "
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Mobile Safari/537.36"
+                "Chrome/120.0.0.0 Safari/537.36"
             ),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7"
-            if self.lang_prefix == "/en"
-            else "zh-CN,zh;q=0.9,en;q=0.8",
-            "Referer": self._build_url("/"),
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Cookie": "hg_age=1; hg_lang=zh-hans",
+            "Referer": self.host + "/",
         }
-
+        ext = extend or ""
+        self.pics_direct = "direct=1" in ext or "direct=1" in str(ext)
         self.categories = [
             {"type_id": "ai-duanju", "type_name": "AI成人短剧"},
             {"type_id": "ai-manju", "type_name": "AI成人漫剧"},
@@ -68,68 +55,25 @@ class Spider(Spider):
             {"type_id": "newest", "type_name": "最近上新"},
         ]
 
-    def _build_url(self, path, use_lang=True):
-        p = "/" + str(path or "").lstrip("/")
-        if use_lang and self.lang_prefix:
-            if p == self.lang_prefix or p.startswith(self.lang_prefix + "/"):
-                return self.host.rstrip("/") + p
-            if p == "/":
-                return self.host.rstrip("/") + self.lang_prefix + "/"
-            return self.host.rstrip("/") + self.lang_prefix + p
-        return self.host.rstrip("/") + p
-
-    def _log(self, msg):
-        if self.debug:
-            try:
-                print(f"[黄果短剧] {msg}")
-            except Exception:
-                pass
-
     # ---------- 基础 ----------
-    def _extract_text(self, r):
-        if r is None:
-            return ""
-        if isinstance(r, str):
-            return r
-        if isinstance(r, (bytes, bytearray)):
-            return bytes(r).decode("utf-8", "ignore")
-        if isinstance(r, (tuple, list)) and r:
-            return self._extract_text(r[0])
-        if hasattr(r, "text") and isinstance(r.text, str):
-            return r.text
-        if hasattr(r, "content"):
-            c = r.content
-            if isinstance(c, (bytes, bytearray)):
-                return bytes(c).decode("utf-8", "ignore")
-            if isinstance(c, str):
-                return c
-        return str(r)
-
     def _get(self, url, referer=None, asjson=False):
         headers = dict(self.headers)
-        headers["Referer"] = referer or self._build_url("/")
+        if referer:
+            headers["Referer"] = referer
         for i in range(3):
             try:
                 r = self.fetch(url, headers=headers, timeout=20, verify=False)
-                if asjson:
-                    if hasattr(r, "json"):
-                        try:
-                            return r.json()
-                        except Exception:
-                            pass
-                    txt = self._extract_text(r).strip()
-                    if txt:
-                        try:
-                            return json.loads(txt)
-                        except Exception:
-                            return {}
+                if not asjson:
+                    return (
+                        r.text
+                        if hasattr(r, "text")
+                        else (r.content.decode("utf-8", "ignore") if hasattr(r, "content") else str(r))
+                    )
+                try:
+                    return r.json()
+                except Exception:
                     return {}
-                txt = self._extract_text(r)
-                if txt:
-                    return txt
-            except Exception as e:
-                self.last_error = f"GET {url} err: {e}"
-                self._log(self.last_error)
+            except Exception:
                 if i == 2:
                     break
                 time.sleep(1.2)
@@ -142,16 +86,12 @@ class Spider(Spider):
         if u.startswith("//"):
             return "https:" + u
         if u.startswith("/"):
-            return self.host.rstrip("/") + u
-        if not u.startswith("http"):
-            return self.host.rstrip("/") + "/" + u.lstrip("/")
+            return self.host + u
         return u
 
     def _img_src(self, u):
-        u = self._fix(u or "")
-        if u.startswith("http") and "?" in u:
-            u = re.sub(r"\?.*", "", u)
-        return u
+        # 保留 auth_key 等 query 参数，避免签名失效导致图片为空
+        return self._fix(u or "")
 
     def _proxy_pic(self, u):
         u = self._img_src(u)
@@ -160,12 +100,8 @@ class Spider(Spider):
         if self.pics_direct:
             return u
         try:
-            proxy = self.getProxyUrl()
-            if not proxy:
-                return u
-            sep = "&" if "?" in proxy else "?"
             enc = quote(b64encode(u.encode("utf-8")).decode("utf-8"), safe="")
-            return f"{proxy}{sep}url={enc}&type=img"
+            return f"{self.getProxyUrl()}&url={enc}&type=img"
         except Exception:
             return u
 
@@ -213,80 +149,46 @@ class Spider(Spider):
         for i in range(3):
             try:
                 r = self.fetch(url, headers=headers, timeout=15, verify=False)
-                status = getattr(r, "status_code", 200)
-                if status == 200:
-                    if hasattr(r, "content") and isinstance(r.content, (bytes, bytearray)):
-                        return bytes(r.content)
-                    if isinstance(r, (bytes, bytearray)):
-                        return bytes(r)
-            except Exception as e:
-                self._log(f"BIN {url} err: {e}")
+                if getattr(r, "status_code", 200) == 200:
+                    return r.content
+            except Exception:
                 if i == 2:
                     break
                 time.sleep(1)
         return None
 
-    # ---------- 列表解析 ----------
-    def _first_img(self, node):
-        for xp in (
-            ".//img/@data-src",
-            ".//img/@data-original",
-            ".//img/@data-lazy-src",
-            ".//img/@src",
-        ):
-            vals = node.xpath(xp)
-            for v in vals:
-                v = (v or "").strip()
-                if v and not v.startswith("data:image"):
-                    return v
-        return ""
-
+    # ---------- 列表解析（关键：排除 __ 子节点） ----------
     def _card(self, card):
-        a_list = card.xpath('.//a[contains(@href,"/detail/") or contains(@href,"/video/")]')
-        if not a_list and card.tag == "a":
-            a_list = [card]
-        if not a_list:
+        a = card.xpath('.//a[contains(@href,"/detail/") or contains(@href,"/video/")]')
+        if not a:
             return None
-        a = a_list[0]
-        href = a.get("href", "") or ""
-        m = re.search(r"/(?:detail|video)/(\d+)", href)
+        a = a[0]
+        href = a.get("href", "")
+        m = re.search(r"/(?:en/)?(?:detail|video)/(\d+)", href)
         if not m:
             return None
-        vid = m.group(1)
-        img = self._first_img(card)
-        title = " ".join(
-            t.strip()
-            for t in card.xpath('.//*[contains(@class,"hg-drama-card__title")]//text()')
-            if t.strip()
+        img = (card.xpath(".//img/@data-src") or card.xpath(".//img/@src") or [""])[0]
+        title = "".join(
+            card.xpath('.//*[contains(@class,"hg-drama-card__title")]//text()')
         ).strip()
         if not title:
-            title = (a.get("title") or a.get("aria-label") or "").strip()
+            title = (a.get("title") or "").strip()
         if not title:
-            imgs = card.xpath(".//img/@alt")
-            if imgs:
-                title = (imgs[0] or "").strip()
+            title = "".join(a.xpath(".//text()")).strip()
         if not title:
-            title = " ".join(t.strip() for t in card.xpath(".//text()") if t.strip()).strip()
-        if not title:
-            title = f"短剧 {vid}"
-
-        rem = " ".join(
-            t.strip()
-            for t in card.xpath('.//*[contains(@class,"hg-drama-card__episode")]//text()')
-            if t.strip()
+            return None
+        rem = "".join(
+            card.xpath('.//*[contains(@class,"hg-drama-card__episode")]//text()')
         ).strip()
-        score = " ".join(
-            t.strip()
-            for t in card.xpath('.//*[contains(@class,"hg-drama-card__score")]//text()')
-            if t.strip()
+        score = "".join(
+            card.xpath('.//*[contains(@class,"hg-drama-card__score")]//text()')
         ).strip()
         if rem and score:
             rem = f"{rem} · {score}"
         elif not rem:
             rem = score
-
         return {
-            "vod_id": vid,
+            "vod_id": m.group(1),
             "vod_name": title,
             "vod_pic": self._proxy_pic(img),
             "vod_remarks": rem,
@@ -294,16 +196,8 @@ class Spider(Spider):
 
     def _cards(self, html, all_grids=False):
         if not html:
-            self._log("empty html")
             return []
-        try:
-            tree = etree.HTML(html)
-        except Exception as e:
-            self._log(f"HTML parse err: {e}")
-            return []
-        if tree is None:
-            return []
-
+        tree = etree.HTML(html)
         card_xp = './/*[contains(@class,"hg-drama-card") and not(contains(@class,"hg-drama-card__"))]'
         nodes = []
         if all_grids:
@@ -313,15 +207,10 @@ class Spider(Spider):
             grids = tree.xpath('//*[contains(@class,"hg-card-grid")]')
             if grids:
                 nodes = grids[0].xpath(card_xp)
-
-        if not nodes:
-            nodes = tree.xpath(
-                '//*[contains(@class,"hg-drama-card") and not(contains(@class,"hg-drama-card__"))]'
-            )
-
-        if not nodes:
-            nodes = tree.xpath('//a[contains(@href,"/detail/") or contains(@href,"/video/")]')
-
+            if not nodes:
+                nodes = tree.xpath(
+                    '//*[contains(@class,"hg-drama-card") and not(contains(@class,"hg-drama-card__"))]'
+                )
         out, seen = [], set()
         for card in nodes:
             try:
@@ -332,20 +221,12 @@ class Spider(Spider):
                 out.append(item)
             except Exception:
                 continue
-
-        self._log(f"parsed cards: {len(out)}")
         return out
 
     def _rank_items(self, html):
         if not html:
             return []
-        try:
-            tree = etree.HTML(html)
-        except Exception:
-            return []
-        if tree is None:
-            return []
-
+        tree = etree.HTML(html)
         item_xp = './/*[contains(@class,"hg-rank-item") and not(contains(@class,"hg-rank-item__"))]'
         lists = tree.xpath('//*[contains(@class,"hg-rank-list")]')
         nodes = lists[0].xpath(item_xp) if lists else tree.xpath(
@@ -354,35 +235,31 @@ class Spider(Spider):
         out, seen = [], set()
         for item in nodes:
             try:
-                a_list = item.xpath('.//a[contains(@href,"/detail/") or contains(@href,"/video/")]')
-                if not a_list:
+                a = item.xpath('.//a[contains(@href,"/detail/") or contains(@href,"/video/")]')
+                if not a:
                     continue
-                href = a_list[0].get("href", "") or ""
-                m = re.search(r"/(?:detail|video)/(\d+)", href)
+                m = re.search(r"/(?:en/)?(?:detail|video)/(\d+)", a[0].get("href", ""))
                 if not m or m.group(1) in seen:
                     continue
                 seen.add(m.group(1))
-                img = self._first_img(item)
-                title = " ".join(
-                    t.strip()
-                    for t in item.xpath('.//*[contains(@class,"hg-rank-item__title")]//text()')
-                    if t.strip()
+                img = (item.xpath(".//img/@data-src") or item.xpath(".//img/@src") or [""])[0]
+                title = "".join(
+                    item.xpath('.//*[contains(@class,"hg-rank-item__title")]//text()')
                 ).strip()
                 if not title:
-                    title = (a_list[0].get("title") or "").strip()
+                    title = (a[0].get("title") or "").strip()
                 if not title:
                     continue
-                remarks = " ".join(
-                    t.strip()
-                    for t in item.xpath('.//*[contains(@class,"hg-rank-item__tags")]//text()')
-                    if t.strip()
-                ).strip()
                 out.append(
                     {
                         "vod_id": m.group(1),
                         "vod_name": title,
                         "vod_pic": self._proxy_pic(img),
-                        "vod_remarks": remarks,
+                        "vod_remarks": "".join(
+                            item.xpath(
+                                './/*[contains(@class,"hg-rank-item__tags")]//text()'
+                            )
+                        ).strip(),
                     }
                 )
             except Exception:
@@ -393,61 +270,32 @@ class Spider(Spider):
         m = re.search(r'data-panel-total="(\d+)"', html or "")
         return int(m.group(1)) if m else 0
 
-    def _fetch_with_lang_fallback(self, path_no_pg, pg=1):
-        p = str(path_no_pg).strip("/")
-        suffix = f"/{p}/" if pg == 1 else f"/{p}/{pg}/"
-        url_lang = self._build_url(suffix, use_lang=True)
-        html = self._get(url_lang)
-        cards = self._cards(html, all_grids=True)
-        if cards:
-            return html, cards, url_lang
-
-        # ลอง fallback เป็น root (ไม่มี /en/) ถ้าเปิด lang อยู่
-        if self.lang_prefix:
-            url_root = self._build_url(suffix, use_lang=False)
-            html2 = self._get(url_root)
-            cards2 = self._cards(html2, all_grids=True)
-            if cards2:
-                return html2, cards2, url_root
-            return html2 or html, cards2, url_root
-        return html, cards, url_lang
-
     # ---------- 接口 ----------
     def homeContent(self, filter):
-        html, cards, _ = self._fetch_with_lang_fallback("", pg=1)
-        if not cards and self.categories:
-            first_tid = self.categories[0]["type_id"]
-            _, cards, _ = self._fetch_with_lang_fallback(first_tid, pg=1)
         return {
             "class": self.categories,
-            "list": cards,
+            "list": self._cards(self._get(self.host), all_grids=True),
             "filters": {},
         }
 
     def homeVideoContent(self):
-        _, cards, _ = self._fetch_with_lang_fallback("", pg=1)
-        return {"list": cards}
+        return {"list": self._cards(self._get(self.host), all_grids=True)}
 
     def categoryContent(self, tid, pg, filter, extend):
         pg = int(pg or 1)
         tid = str(tid).strip("/")
         if "rank" in tid:
-            suffix = f"/{tid}/" if pg == 1 else f"/{tid}/{pg}/"
-            url = self._build_url(suffix, use_lang=True)
-            html = self._get(url)
-            cards = self._rank_items(html) or self._cards(html, all_grids=True)
-            if not cards and self.lang_prefix:
-                html2 = self._get(self._build_url(suffix, use_lang=False))
-                cards = self._rank_items(html2) or self._cards(html2, all_grids=True)
+            url = f"{self.host}/{tid}/" if pg == 1 else f"{self.host}/{tid}/{pg}/"
             return {
                 "page": pg,
                 "pagecount": 9999,
                 "limit": 20,
                 "total": 99999,
-                "list": cards,
+                "list": self._rank_items(self._get(url)),
             }
-
-        html, cards, _ = self._fetch_with_lang_fallback(tid, pg=pg)
+        url = f"{self.host}/{tid}/" if pg == 1 else f"{self.host}/{tid}/{pg}/"
+        html = self._get(url)
+        cards = self._cards(html)
         total = self._panel_total(html)
         pagecount = max(1, (total + 23) // 24) if total else 9999
         return {
@@ -460,45 +308,44 @@ class Spider(Spider):
 
     def detailContent(self, ids):
         vid = str(ids[0])
-        html = self._get(self._build_url(f"/detail/{vid}/", use_lang=True))
-        if not html and self.lang_prefix:
-            html = self._get(self._build_url(f"/detail/{vid}/", use_lang=False))
+        html = ""
+        for path in (f"/video/{vid}/", f"/en/video/{vid}/", f"/detail/{vid}/"):
+            candidate = self._get(self.host + path)
+            if candidate and ("hg-web-detail" in candidate or "<h1" in candidate):
+                html = candidate
+                break
         result = {"list": []}
         if not html:
             return result
         tree = etree.HTML(html)
-        if tree is None:
-            return result
-        name = " ".join(t.strip() for t in tree.xpath("//h1//text()") if t.strip()).strip()
+        name = "".join(tree.xpath("//h1/text()")).strip()
         if not name:
-            name = f"短剧 {vid}"
-
-        pic = self._first_img(tree)
-        desc = " ".join(
-            t.strip()
-            for t in tree.xpath('//*[contains(@class,"hg-web-detail__desc")]//text()')
-            if t.strip()
+            return result
+        pic_l = tree.xpath(
+            '//*[contains(@class,"hg-web-detail__poster")]//img/@data-src'
+        )
+        if not pic_l:
+            pic_l = tree.xpath(
+                '//*[contains(@class,"hg-web-detail__poster")]//img/@src'
+            )
+        pic = pic_l[0].strip() if pic_l else ""
+        desc = "".join(
+            tree.xpath('//*[contains(@class,"hg-web-detail__desc")]//text()')
         ).strip()
-        remarks = " ".join(
-            t.strip()
-            for t in tree.xpath(
+        remarks = "".join(
+            tree.xpath(
                 '//*[contains(@class,"hg-web-detail__poster")]'
                 '//*[contains(@class,"hg-web-detail__episode")]//text()'
             )
-            if t.strip()
         ).strip()
-        score = " ".join(
-            t.strip()
-            for t in tree.xpath('//*[contains(@class,"hg-web-detail__score")]//text()')
-            if t.strip()
+        score = "".join(
+            tree.xpath('//*[contains(@class,"hg-web-detail__score")]//text()')
         ).strip()
-        meta = " ".join(
-            t.strip()
-            for t in tree.xpath(
+        meta = "".join(
+            tree.xpath(
                 '//*[contains(@class,"hg-web-detail__meta")]'
                 '/span[not(contains(@class,"score"))]//text()'
             )
-            if t.strip()
         ).strip()
 
         eps = []
@@ -507,17 +354,16 @@ class Spider(Spider):
             if not href:
                 continue
             eid = a.get("data-ep-id", "")
-            name_ep = f"第{eid}集" if eid else " ".join(t.strip() for t in a.xpath(".//text()") if t.strip()).strip()
+            name_ep = f"第{eid}集" if eid else "".join(a.xpath(".//text()")).strip()
             if not name_ep:
                 name_ep = "播放"
             eps.append(f"{name_ep}${self._fix(href)}")
-
         if not eps:
             play = tree.xpath('//*[contains(@class,"hg-web-detail__play")]/@href')
             if play:
                 eps = [f"第1集${self._fix(play[0])}"]
             else:
-                eps = [f"第1集${self._build_url(f'/video/{vid}/', use_lang=True)}"]
+                eps = [f"第1集${self.host}/video/{vid}/"]
 
         info = {
             "vod_id": vid,
@@ -548,19 +394,13 @@ class Spider(Spider):
         return result
 
     def searchContent(self, key, quick, pg="1"):
-        q = quote(str(key))
-        url = self._build_url(f"/search/video/{q}/", use_lang=True)
-        html = self._get(url)
-        cards = self._cards(html, all_grids=True)
-        if not cards and self.lang_prefix:
-            html2 = self._get(self._build_url(f"/search/video/{q}/", use_lang=False))
-            cards = self._cards(html2, all_grids=True)
-        return {"list": cards, "page": int(pg or 1)}
+        url = f"{self.host}/search/video/{quote(key)}/"
+        return {"list": self._cards(self._get(url)), "page": int(pg or 1)}
 
     def playerContent(self, flag, id, vipFlags):
         url = self._fix(id)
         play = ""
-        html = self._get(url, referer=self._build_url("/"))
+        html = self._get(url, referer=self.host)
         if html:
             mm = re.search(
                 r'<script id="videoInitialData" type="application/json">(.*?)</script>',
@@ -576,15 +416,17 @@ class Spider(Spider):
                     em = re.search(r"/ep-(\d+)/", url)
                     ep = str(em.group(1)) if em else "1"
                     srcs = data.get("epPlaySrcs") or {}
-                    play = srcs.get(ep) or data.get("videoSrc") or ""
+                    play = srcs.get(ep) or data.get("videoSrc") or data.get("playUrl") or ""
             if not play:
-                m = re.search(r'(https?://[^"\']+\.m3u8[^"\']*)', html)
-                if m:
-                    play = m.group(1)
-                else:
-                    m = re.search(r'(https?://[^"\']+\.mp4[^"\']*)', html)
+                for pat in (
+                    r'"(?:playUrl|videoSrc|m3u8|url)"\s*:\s*"(https?://[^"]+\.(?:m3u8|mp4)[^"]*)"',
+                    r'(https?://[^"\']+\.m3u8[^"\']*)',
+                    r'(https?://[^"\']+\.mp4[^"\']*)',
+                ):
+                    m = re.search(pat, html)
                     if m:
                         play = m.group(1)
+                        break
         if play:
             play = play.replace("\\u0026", "&").replace("\\/", "/")
             if not play.startswith("http"):
@@ -592,9 +434,11 @@ class Spider(Spider):
                 play = mm2.group(1) if mm2 else ""
         header = {
             "User-Agent": self.headers.get("User-Agent", "Mozilla/5.0"),
-            "Referer": self._build_url("/"),
+            "Referer": self.host + "/",
         }
-        return {"parse": 0, "url": play, "header": header}
+        if play:
+            return {"parse": 0, "url": play, "header": header}
+        return {"parse": 1, "url": url, "header": header}
 
     def localProxy(self, param):
         try:
@@ -604,9 +448,9 @@ class Spider(Spider):
                     url = b64decode(unquote(raw).encode("utf-8")).decode("utf-8")
                     url = self._img_src(url)
                     if url:
-                        data_bin = self._get_bin(url)
-                        if data_bin:
-                            data = self._decrypt_img(data_bin)
+                        raw_bin = self._get_bin(url)
+                        if raw_bin:
+                            data = self._decrypt_img(raw_bin)
                             return [200, self._img_ct(data), data]
         except Exception:
             pass
